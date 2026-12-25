@@ -14,6 +14,12 @@ use Psr\Http\Message\ServerRequestInterface;
 
 final class TrustedProxyMiddlewareTest extends TestCase
 {
+    private const array ALL_HEADERS = [
+        TrustedProxyMiddleware::FORWARDED_FOR,
+        TrustedProxyMiddleware::FORWARDED_PROTO,
+        TrustedProxyMiddleware::FORWARDED_HOST,
+        TrustedProxyMiddleware::FORWARDED_PORT,
+    ];
     private const array PROXIES = ['10.0.0.0/8', '172.18.0.5', '2001:db8::/32'];
 
     /**
@@ -34,7 +40,7 @@ final class TrustedProxyMiddlewareTest extends TestCase
     private function process(ServerRequestInterface $request, ?array $headers = null, string $attribute = TrustedProxyMiddleware::ATTRIBUTE): ServerRequestInterface
     {
         $middleware = $headers === null
-            ? new TrustedProxyMiddleware(self::PROXIES, attribute: $attribute)
+            ? new TrustedProxyMiddleware(self::PROXIES, self::ALL_HEADERS, $attribute)
             : new TrustedProxyMiddleware(self::PROXIES, $headers, $attribute);
         $response = $this->createStub(ResponseInterface::class);
         $handler = new RecordingHandler($response);
@@ -100,6 +106,9 @@ final class TrustedProxyMiddlewareTest extends TestCase
             'ipv6 proxy in the chain' => ['198.51.100.1, 2001:db8::7', '198.51.100.1'],
             'ipv4-mapped client' => ['::ffff:198.51.100.1', '198.51.100.1'],
             'ipv4-mapped proxy' => ['198.51.100.1, ::ffff:10.0.0.9', '198.51.100.1'],
+            'text after the port' => ['198.51.100.1, 9.9.9.9:80x, 10.0.0.2', '10.0.0.2'],
+            'text after the brackets' => ['198.51.100.1, [2001:db9::1]x, 10.0.0.2', '10.0.0.2'],
+            'text before the address' => ['198.51.100.1, x9.9.9.9:80, 10.0.0.2', '10.0.0.2'],
             'port appended' => ['198.51.100.1:5678, [2001:db8::7]:443', '198.51.100.1'],
         ];
     }
@@ -154,9 +163,9 @@ final class TrustedProxyMiddlewareTest extends TestCase
         $this->assertSame('q=1', $received->getUri()->getQuery());
     }
 
-    public function testProtoUsesTheFirstValue(): void
+    public function testProtoUsesTheValueOfTheNearestProxy(): void
     {
-        $received = $this->process($this->request('10.0.0.1', ['X-Forwarded-Proto' => 'https, http']));
+        $received = $this->process($this->request('10.0.0.1', ['X-Forwarded-Proto' => 'http, https']));
 
         $this->assertSame('https', $received->getUri()->getScheme());
     }
@@ -168,11 +177,32 @@ final class TrustedProxyMiddlewareTest extends TestCase
         $this->assertSame($request->getUri(), $this->process($request)->getUri());
     }
 
-    public function testSameSchemeKeepsThePort(): void
+    public function testInternalPortIsDroppedEvenWhenTheSchemeIsTheSame(): void
     {
         $request = $this->request('10.0.0.1', ['X-Forwarded-Proto' => 'http']);
 
+        $this->assertSame('http://internal/path?q=1', (string) $this->process($request)->getUri());
+    }
+
+    public function testInternalPortIsKeptWithoutAnyForwardedHeader(): void
+    {
+        foreach ([[], ['X-Forwarded-Proto' => 'ftp', 'X-Forwarded-Host' => 'a b']] as $headers) {
+            $request = $this->request('10.0.0.1', $headers);
+
+            $this->assertSame(8080, $this->process($request)->getUri()->getPort());
+        }
+    }
+
+    public function testPortOfTheHostHeaderIsIgnoredWhenAHostIsForwarded(): void
+    {
+        $request = $this->request('10.0.0.1', ['Host' => 'internal:8080', 'X-Forwarded-Host' => 'internal']);
+        $this->assertNull($this->process($request)->getUri()->getPort());
+
+        $request = $this->request('10.0.0.1', ['Host' => 'internal:8080', 'X-Forwarded-Proto' => 'https']);
         $this->assertSame(8080, $this->process($request)->getUri()->getPort());
+
+        $request = $this->request('10.0.0.1', ['Host' => 'internal:80', 'X-Forwarded-Proto' => 'https']);
+        $this->assertNull($this->process($request)->getUri()->getPort());
     }
 
     public function testHostAndPort(): void
@@ -267,6 +297,7 @@ final class TrustedProxyMiddlewareTest extends TestCase
     {
         return [
             'zero' => ['0'],
+            'text after the port' => ['443x'],
             'too big' => ['65536'],
             'negative' => ['-1'],
             'not a number' => ['https'],
@@ -366,7 +397,7 @@ final class TrustedProxyMiddlewareTest extends TestCase
 
     public function testInstanceIsReusable(): void
     {
-        $middleware = new TrustedProxyMiddleware(self::PROXIES);
+        $middleware = new TrustedProxyMiddleware(self::PROXIES, self::ALL_HEADERS);
         $handler = new RecordingHandler($this->createStub(ResponseInterface::class));
 
         $middleware->process($this->request('10.0.0.1', ['X-Forwarded-For' => '198.51.100.1', 'X-Forwarded-Proto' => 'https']), $handler);
@@ -378,5 +409,65 @@ final class TrustedProxyMiddlewareTest extends TestCase
         $this->assertSame('https', $first->getUri()->getScheme());
         $this->assertSame('203.0.113.7', $second->getAttribute('client_ip'));
         $this->assertSame('http', $second->getUri()->getScheme());
+    }
+
+    public function testHostAndPortAreIgnoredByDefault(): void
+    {
+        $handler = new RecordingHandler($this->createStub(ResponseInterface::class));
+
+        (new TrustedProxyMiddleware(self::PROXIES))->process($this->request('10.0.0.1', [
+            'X-Forwarded-Host' => 'evil.example',
+            'X-Forwarded-Port' => '1337',
+            'X-Forwarded-Proto' => 'https',
+        ], 'http://real.example/'), $handler);
+
+        $uri = $handler->received()->getUri();
+        $this->assertSame('real.example', $uri->getHost());
+        $this->assertSame('https', $uri->getScheme());
+        $this->assertNull($uri->getPort());
+    }
+
+    public function testHostForgedByTheClientLosesToTheOneOfTheProxy(): void
+    {
+        $received = $this->process($this->request('10.0.0.1', ['X-Forwarded-Host' => 'evil.example, real.example']));
+
+        $this->assertSame('real.example', $received->getUri()->getHost());
+    }
+
+    public function testPublicPortOfTheHostHeaderIsKept(): void
+    {
+        $request = new ServerRequest(
+            new Uri('http://real.example:8443/'),
+            ['REMOTE_ADDR' => '10.0.0.1', 'HTTP_HOST' => 'real.example:8443'],
+            ['X-Forwarded-Proto' => 'https']
+        );
+
+        $this->assertSame(8443, $this->process($request)->getUri()->getPort());
+    }
+
+    public function testBoundsOfAPortAndOfAPrefix(): void
+    {
+        foreach ([1, 65535] as $port) {
+            $received = $this->process($this->request('10.0.0.1', ['X-Forwarded-Port' => (string) $port]));
+            $this->assertSame($port, $received->getUri()->getPort());
+        }
+
+        $trusts = static function (string $proxy, string $ip): bool {
+            $handler = new RecordingHandler(self::createStub(ResponseInterface::class));
+            (new TrustedProxyMiddleware([$proxy]))->process(
+                new ServerRequest(new Uri('http://a/'), ['REMOTE_ADDR' => $ip], ['X-Forwarded-For' => '198.51.100.1']),
+                $handler
+            );
+
+            return $handler->received()->getAttribute(TrustedProxyMiddleware::ATTRIBUTE) === '198.51.100.1';
+        };
+
+        $this->assertTrue($trusts('0.0.0.0/0', '203.0.113.7'));
+        $this->assertTrue($trusts('10.0.0.8/32', '10.0.0.8'));
+        $this->assertFalse($trusts('10.0.0.8/32', '10.0.0.9'));
+        $this->assertTrue($trusts('10.0.0.8/31', '10.0.0.9'));
+        $this->assertFalse($trusts('10.0.0.8/31', '10.0.0.10'));
+        $this->assertTrue($trusts(' 2001:db8::/127 ', '2001:db8::1'));
+        $this->assertFalse($trusts('2001:db8::/127', '2001:db8::2'));
     }
 }

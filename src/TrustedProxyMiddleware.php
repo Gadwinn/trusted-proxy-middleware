@@ -54,15 +54,17 @@ final class TrustedProxyMiddleware implements MiddlewareInterface
 
     /**
      * @param list<string> $trustedProxies IP addresses or CIDR ranges (IPv4/IPv6) of the proxies,
-     *                                     e.g. ['172.18.0.0/16', '::1']
-     * @param list<string> $headers        Headers taken into account, all by default
+     *                                     e.g. ['172.18.0.5', '::1']
+     * @param list<string> $headers        Headers taken into account. By default only X-Forwarded-For and
+     *                                     X-Forwarded-Proto: a header that the proxy does not set comes from
+     *                                     the client, who could choose the host of every generated URL
      * @param string       $attribute      Name of the request attribute receiving the client IP
      *
      * @throws InvalidArgumentException On an invalid IP address, CIDR range or header name.
      */
     public function __construct(
         array $trustedProxies,
-        array $headers = [self::FORWARDED_FOR, self::FORWARDED_PROTO, self::FORWARDED_HOST, self::FORWARDED_PORT],
+        array $headers = [self::FORWARDED_FOR, self::FORWARDED_PROTO],
         private readonly string $attribute = self::ATTRIBUTE,
     ) {
         $networks = [];
@@ -141,36 +143,34 @@ final class TrustedProxyMiddleware implements MiddlewareInterface
 
     /**
      * Applies X-Forwarded-Proto, X-Forwarded-Host and X-Forwarded-Port to the URI. Without a
-     * forwarded port, a changed scheme or host falls back to the default port of the scheme,
-     * the port seen by PHP being the one of the proxy.
+     * forwarded port, the port seen by PHP is the one the proxy connects to: the default port of
+     * the scheme replaces it, unless the client gave this port in Host.
      */
     private function resolveUri(ServerRequestInterface $request): UriInterface
     {
         $uri = $request->getUri();
-        $changed = false;
-
         $scheme = $this->isEnabled(self::FORWARDED_PROTO)
-            ? strtolower($this->firstValue($request, self::FORWARDED_PROTO))
+            ? strtolower($this->lastValue($request, self::FORWARDED_PROTO))
             : '';
-        if (in_array($scheme, self::SCHEMES, true) && $scheme !== $uri->getScheme()) {
+        $isForwarded = in_array($scheme, self::SCHEMES, true);
+        if ($isForwarded && $scheme !== $uri->getScheme()) {
             $uri = $uri->withScheme($scheme);
-            $changed = true;
         }
 
         $hostPort = null;
         $host = $this->isEnabled(self::FORWARDED_HOST)
-            ? $this->parseHost($this->firstValue($request, self::FORWARDED_HOST))
+            ? $this->parseHost($this->lastValue($request, self::FORWARDED_HOST))
             : null;
         if ($host !== null) {
             [$hostName, $hostPort] = $host;
+            $isForwarded = true;
             if ($hostName !== $uri->getHost()) {
                 $uri = $uri->withHost($hostName);
-                $changed = true;
             }
         }
 
         $port = $this->isEnabled(self::FORWARDED_PORT)
-            ? $this->parsePort($this->firstValue($request, self::FORWARDED_PORT))
+            ? $this->parsePort($this->lastValue($request, self::FORWARDED_PORT))
             : null;
         $port ??= $hostPort;
 
@@ -178,17 +178,27 @@ final class TrustedProxyMiddleware implements MiddlewareInterface
             return $port !== $uri->getPort() ? $uri->withPort($port) : $uri;
         }
 
-        return $changed && $uri->getPort() !== null ? $uri->withPort(null) : $uri;
+        if (!$isForwarded || $uri->getPort() === null) {
+            return $uri;
+        }
+
+        // "Host: example.com:8443" kept by the proxy: this port is the public one
+        $clientHost = $request->getServerParams()['HTTP_HOST'] ?? $request->getHeaderLine('Host');
+        $isPublicPort = $host === null && is_string($clientHost)
+            && str_ends_with($clientHost, ':' . $uri->getPort());
+
+        return $isPublicPort ? $uri : $uri->withPort(null);
     }
 
     /**
-     * First value of a header which may hold a comma separated list.
+     * Last value of a header which may hold a comma separated list: the one added by the nearest
+     * proxy. The values on its left may have been sent by the client.
      */
-    private function firstValue(ServerRequestInterface $request, string $header): string
+    private function lastValue(ServerRequestInterface $request, string $header): string
     {
         $line = $request->getHeaderLine($header);
 
-        return trim(explode(',', $line, 2)[0]);
+        return trim(substr($line, (int) strrpos(',' . $line, ',')));
     }
 
     /**
